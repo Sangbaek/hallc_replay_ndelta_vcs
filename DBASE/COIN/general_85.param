@@ -37,8 +37,8 @@ cminch=2.54
 #include "PARAM/HMS/DC/hdc_calib.param"
 #include "PARAM/HMS/DC/hdc_tzero_per_wire.param"
 #include "PARAM/HMS/HODO/hhodo_calib.param"
-#include "PARAM/HMS/HODO/hhodo_TWcalib_1.param"
-#include "PARAM/HMS/HODO/hhodo_Vpcalib_1.param"
+#include "PARAM/HMS/HODO/hhodo_TWcalib_0.param"
+#include "PARAM/HMS/HODO/hhodo_Vpcalib_0.param"
 #include "PARAM/HMS/AERO/haero_calib.param"
 #include "PARAM/HMS/CAL/hcal_calib.param"
 
