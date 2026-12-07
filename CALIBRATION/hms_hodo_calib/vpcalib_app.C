@@ -39,29 +39,31 @@
 // normalized etracknorm), set applyCalCut=false and leave the other two
 // on -- don't drop all PID just because one branch is dead.
 //
-// SIGMA (hhodo_PosSigma/NegSigma, a per-paddle timing resolution) is
-// computed here the same way as in the SHMS app. The original HMS
-// script's own sigma code references DiffDistTWCorr before it is ever
-// assigned, so there is nothing reliable to replicate; the SHMS
-// definition is used instead. PosSigma and NegSigma are the same array
-// written twice. For each paddle, with v_p/cable as written to the
-// .param file:
-//   DiffDistTWCorr = v_p * (0.5*(TW_neg - TW_pos) - cable)     [cm]
-//   residual       = DiffDistTWCorr - TrackPos                  [cm]
-//   sigma          = StdDev(residual) / (2 * v_p)               [ns]
-// using the same events that fill the fit histograms. A paddle whose
-// v_p AND cable are identical (to the 6 decimals of the .param file) to
-// the loaded reference (referenceTag, "vanilla" for the untagged file)
-// is not recomputed; the reference's own sigma is copied instead. If no
-// reference is loaded, nothing can be copied and every paddle is
-// recomputed.
+// SIGMA: phodo-style PosSigma/NegSigma (hhodo_PosSigma / hhodo_NegSigma)
+// are computed here too, as a by-product of the same data -- no extra tree
+// pass. Per-paddle candidates (TW-corrected pos/neg times + track position)
+// are cached during BuildHistos(), and ComputeSigma() runs before every real
+// save using whatever v_p/cable the session holds for that paddle:
+//   DiffDistTWCorr = v_p * 0.5*(TW_neg - 2*cable - TW_pos)   [cm]
+//   residual       = DiffDistTWCorr - TrackPos               [cm]
+//   sigma          = StdDev(residual) / (2 * v_p)            [ns]
+// (PosSigma and NegSigma are the same array written twice.) A paddle whose
+// v_p/cable were copied from the reference has too little data of its own, so
+// it inherits the REFERENCE's sigma instead of a near-empty StdDev().
+// (The original HMS script's own sigma block referenced an unassigned array;
+// this uses the SHMS-script formula, which is the sensible one.)
 //
-// SIGMAONLY: like compareOnly, loads this tag's already-saved
-// hhodo_Vpcalib_<tag>.param and trusts its v_p/cable (no fitting), but
-// DOES save: sigma is recomputed (or copied from the reference where
-// v_p/cable match it) and written together with the unchanged
-// v_p/cable. Use this to update sigma alone after fitting.
-// (compareOnly and sigmaOnly together is nonsensical -- compareOnly wins.)
+// SIGMAONLY: like compareOnly it loads this tag's already-saved velFit/
+// cableFit (no fitting), but UNLIKE compareOnly it DOES save: velFit/cableFit
+// are written back exactly as loaded, with freshly recomputed sigma.
+// (compareOnly and sigmaOnly together: compareOnly wins.)
+//
+// REFERENCE vs RESUME: only the file named by referenceTag ("vanilla" =
+// untagged hhodo_Vpcalib.param) is ever a reference (black dotted, and the
+// source of reference sigma). In a normal fitting session, an existing
+// hhodo_Vpcalib_<outputTag>.param is separately "resumed" to prefill red
+// results; that is announced as "resumed from own prior save" and never
+// touches the reference.
 //
 // COMPAREONLY: a pure review mode, not a fitting mode. compareOnly=true
 // never calls DoFit() at all -- it asserts a calibration for this exact
@@ -76,14 +78,14 @@
 //   root -l 'vpcalib_app.C(23859)'
 //   root -l 'vpcalib_app.C(23859, 0, "0")'     // + reference = a saved tag
 //
-// Recompute sigma only, leaving velFit/cableFit as already saved (last arg):
-//   root -l -b -q 'vpcalib_app.C(26138, 0, "vanilla", true, "0", "", 10.0, "", "./vpcalib_qa", "../../PARAM", true, 0.0, false, true, true, false, true)'
-//
 // Non-interactive (batch), 4th arg = true:
 //   root -l -b -q 'vpcalib_app.C(23859, 0, "", true)'
 //
 // Review an already-saved calibration against vanilla, no fitting:
 //   root -l -b -q 'vpcalib_app.C(26138, 0, "vanilla", true, "0", "", 10.0, "", "./vpcalib_qa", "../../PARAM", true, 0.0, false, true, true, true)'
+//
+// Recompute sigma only, leaving velFit/cableFit as already saved (saves!):
+//   root -l -b -q 'vpcalib_app.C(26138, 0, "vanilla", true, "0", "", 10.0, "", "./vpcalib_qa", "../../PARAM", true, 0.0, false, true, true, false, true)'
 //
 // Combining runs / |H.gtr.dp| cut, "runs" is the 6th positional arg:
 //   root -l 'vpcalib_app.C(0, 0, "", false, "", "23859,23860", 10.0)'
@@ -216,24 +218,16 @@ Bool_t   gApplyCerCut = kTRUE;   // H.cer.npeSum cut
 Bool_t   gApplyTrackCut = kTRUE; // H.dc.ntrack cut
 Double_t gMinEntriesForFit = 0.0;
 Bool_t   gAutoConstrainOutOfRange = kFALSE; // opt-in; original script has no such fallback at all
-Bool_t   gSigmaOnly = kFALSE;   // load this tag's ALREADY-SAVED velFit/cableFit (no fitting, like compareOnly),
-                                // but DOES save -- recomputes+writes sigma, leaving velFit/cableFit as loaded
 
-// Sigma (timing resolution) support. BuildHistos() caches, for every
-// event that fills a paddle's fit histogram, the half time difference
-// and track position; ComputeSigma() turns them into sigma right before
-// any save, using whatever v_p/cable the session holds at that point.
-struct SigCand { Float_t halfDiff; Float_t pos; };
-std::vector<SigCand> gSigCands[4][nBarsMax];
+Bool_t   gSigmaOnly = kFALSE;   // load already-saved velFit/cableFit (no fitting), recompute sigma, DO save
+
+// Per-paddle cached candidates (filled in BuildHistos pass 2) for ComputeSigma().
+struct PaddleCand { Double_t twPos, twNeg, trackPos; };
+std::map<TString, std::vector<PaddleCand>> gCandidatesByChannel;
 Double_t gSigma[4][nBarsMax] = {{0}};
 Bool_t   gSigmaComputed = kFALSE;
-// The reference file's own PosSigma, loaded alongside velFit/cableFit.
 Double_t gReferenceSigma[4][nBarsMax] = {{0}};
 Bool_t   gHaveReferenceSigma = kFALSE;
-// Sigma blocks carried over from an existing hhodo_Vpcalib.param -- only
-// used as a fallback if ComputeSigma() has nothing to write.
-TString  gSigmaPosBlockRaw, gSigmaNegBlockRaw;
-Bool_t   gHaveCarriedSigma = kFALSE;
 
 std::vector<Channel> gChannels;
 std::map<TString, TH2F*> gHist;
@@ -316,8 +310,6 @@ void BuildHistos() {
   }
 
   Long64_t nentries = T->GetEntries();
-  for (Int_t ipl = 0; ipl < 4; ipl++)
-    for (Int_t ipad = 0; ipad < nBarsMax; ipad++) gSigCands[ipl][ipad].clear();
 
   // Pass 1: per-(plane,paddle) mean/stddev of the TW-average time
   // (fitHodoCalib.C's "FIRST PASS"). Note the original ALSO has a
@@ -368,7 +360,7 @@ void BuildHistos() {
         Double_t halfDiff = 0.5 * (n - p);
         Double_t pos = (ipl == 0 || ipl == 2) ? trackY[ipl] : trackX[ipl]; // 1x/2x -> TrackYPos, 1y/2y -> TrackXPos
         gHist[key]->Fill(pos, halfDiff);
-        gSigCands[ipl][ipad - 1].push_back(SigCand{(Float_t)halfDiff, (Float_t)pos});
+        gCandidatesByChannel[key].push_back(PaddleCand{p, n, pos});
       }
     }
   }
@@ -486,17 +478,20 @@ TString LegacyParamPath(const TString &tag, Bool_t staged) {
   return Form("%s/HMS/HODO/hhodo_Vpcalib.param", gParamDir.Data());
 }
 
-void LoadLegacyParam(const TString &path) {
+void LoadLegacyParam(const TString &path, Bool_t isReference = kTRUE) {
   std::ifstream in(path.Data());
   if (!in.is_open()) { printf("  (no legacy param file at %s)\n", path.Data()); return; }
-  Double_t vel[4][nBarsMax] = {{0}}, cable[4][nBarsMax] = {{0}};
-  Double_t sig[4][nBarsMax] = {{0}};
+  Double_t vel[4][nBarsMax] = {{0}}, cable[4][nBarsMax] = {{0}}, sig[4][nBarsMax] = {{0}};
   ParseParamBlock(in, "hhodo_velFit", vel);
   in.clear(); in.seekg(0); ParseParamBlock(in, "hhodo_cableFit", cable);
   in.clear(); in.seekg(0); ParseParamBlock(in, "hhodo_PosSigma", sig);
-  gHaveReferenceSigma = (ExtractRawBlock(path, "hhodo_PosSigma").Length() > 0);
-  for (Int_t ipl = 0; ipl < 4; ipl++)
-    for (Int_t ipad = 0; ipad < nBarsMax; ipad++) gReferenceSigma[ipl][ipad] = sig[ipl][ipad];
+  // Only a genuine reference load may set the reference sigma; the own-tag
+  // resume (isReference=false) must never overwrite it.
+  if (isReference) {
+    for (Int_t ipl = 0; ipl < 4; ipl++)
+      for (Int_t ipad = 0; ipad < nBarsMax; ipad++) gReferenceSigma[ipl][ipad] = sig[ipl][ipad];
+    gHaveReferenceSigma = kTRUE;
+  }
   for (Int_t ipl = 0; ipl < 4; ipl++)
     for (Int_t ipad = 1; ipad <= gNbars[ipl]; ipad++) {
       if (IsPermanentlyOff(ipl, 0, ipad) || IsPermanentlyOff(ipl, 1, ipad)) continue;
@@ -508,7 +503,7 @@ void LoadLegacyParam(const TString &path) {
       r.fitted = kTRUE; r.source = "reference-file";
       gRefResults[ChanLabel(ch)] = r;
     }
-  printf("  loaded reference param: %s\n", path.Data());
+  printf("  %s: %s\n", isReference ? "loaded reference param" : "resumed from own prior save (NOT a reference)", path.Data());
 }
 
 // compareOnly mode: loads THIS run/tag's own already-staged calibration
@@ -555,86 +550,37 @@ void SeedFromOwnPriorSave() {
   if (!test.is_open()) return;
   test.close();
   std::map<TString, FitRec> saved = gRefResults;
-  // LoadLegacyParam() also loads PosSigma into the reference-sigma slots;
-  // keep the real reference's sigma, not this tag's own prior save.
-  Double_t savedSigma[4][nBarsMax];
-  for (Int_t ipl = 0; ipl < 4; ipl++)
-    for (Int_t ipad = 0; ipad < nBarsMax; ipad++) savedSigma[ipl][ipad] = gReferenceSigma[ipl][ipad];
-  Bool_t savedHaveSigma = gHaveReferenceSigma;
   gRefResults.clear();
-  LoadLegacyParam(path);
+  LoadLegacyParam(path, kFALSE);
   for (auto &kv : gRefResults)
     if (!gResults.count(kv.first)) { gResults[kv.first] = kv.second; gResults[kv.first].source = "resumed"; }
   gRefResults = saved;
-  for (Int_t ipl = 0; ipl < 4; ipl++)
-    for (Int_t ipad = 0; ipad < nBarsMax; ipad++) gReferenceSigma[ipl][ipad] = savedSigma[ipl][ipad];
-  gHaveReferenceSigma = savedHaveSigma;
 }
 
-// Carry over PosSigma/NegSigma from whatever param file already exists
-// (this tag's own staged file if present, else vanilla). Must run BEFORE
-// WriteLegacyParam() opens (and truncates) the output file.
-void LoadCarriedSigma() {
-  TString ownPath = LegacyParamPath(EffectiveTag(), kTRUE);
-  std::ifstream ownTest(ownPath.Data());
-  TString sourcePath = ownTest.is_open() ? ownPath : LegacyParamPath("", kFALSE);
-  ownTest.close();
-  gSigmaPosBlockRaw = ExtractRawBlock(sourcePath, "hhodo_PosSigma");
-  gSigmaNegBlockRaw = ExtractRawBlock(sourcePath, "hhodo_NegSigma");
-  gHaveCarriedSigma = (gSigmaPosBlockRaw.Length() > 0 && gSigmaNegBlockRaw.Length() > 0);
-  if (gHaveCarriedSigma) printf("Carried over PosSigma/NegSigma from %s\n", sourcePath.Data());
-  else printf("No existing PosSigma/NegSigma found -- will write a 1.0 placeholder unless sigma is computed.\n");
-}
-
-// The v_p/cable that WriteLegacyParam() will write for this channel
-// (flat fallback if the channel was never touched).
-void EffectiveVpCable(const TString &key, Double_t &vp, Double_t &cable) {
-  vp = kVelFallback; cable = 0.0;
-  if (gResults.count(key)) { vp = gResults[key].vp; cable = gResults[key].cable; }
-}
-
-// True if this channel's v_p AND cable match the loaded reference to
-// within the precision of the .param files (6 decimals). Such a paddle
-// has the reference's timing calibration, so the reference's sigma is
-// carried over instead of being recomputed.
-const Double_t kRefMatchTol = 1.0e-6;
-Bool_t SameAsReference(const TString &key) {
-  if (!gHaveReferenceSigma || !gRefResults.count(key)) return kFALSE;
-  Double_t vp, cable;
-  EffectiveVpCable(key, vp, cable);
-  const FitRec &rr = gRefResults[key];
-  return (TMath::Abs(vp - rr.vp) < kRefMatchTol && TMath::Abs(cable - rr.cable) < kRefMatchTol);
-}
-
-// Computes hhodo_PosSigma/NegSigma from the events cached in
-// BuildHistos() (no second tree read), using the v_p/cable this session
-// holds for each paddle right now (fresh fit, resumed, saved, or
-// reference-copied). Paddles identical to the reference take the
-// reference's sigma. See the header for the formula.
+// Computes hhodo_PosSigma/NegSigma from the candidates cached in BuildHistos()
+// (no second tree read), using whatever v_p/cable gResults holds per paddle.
 void ComputeSigma() {
-  Int_t nComputed = 0, nCopiedFromRef = 0, nUndetermined = 0;
+  if (gCandidatesByChannel.empty()) { printf("No cached candidates -- cannot compute sigma.\n"); return; }
+  Int_t nComputed = 0, nCopiedFromRef = 0;
   for (auto &ch : gChannels) {
     TString key = ChanLabel(ch);
-    Int_t ipl = ch.plane, ipad = ch.paddle - 1;
-    gSigma[ipl][ipad] = 0.0;
-    Bool_t copyRef = (gResults.count(key) && gResults[key].source.BeginsWith("reference-copied")) || SameAsReference(key);
-    if (copyRef && gHaveReferenceSigma) {
-      gSigma[ipl][ipad] = gReferenceSigma[ipl][ipad];
-      ++nCopiedFromRef;
+    if (!gResults.count(key) || !gResults[key].fitted) continue;
+    FitRec &r = gResults[key];
+    if (r.source.BeginsWith("reference-copied")) {
+      // vp/cable came from the reference, so this run has too little data
+      // of its own for a meaningful residual -- inherit reference sigma.
+      if (gHaveReferenceSigma) { gSigma[ch.plane][ch.paddle - 1] = gReferenceSigma[ch.plane][ch.paddle - 1]; ++nCopiedFromRef; }
       continue;
     }
-    Double_t vp, cable;
-    EffectiveVpCable(key, vp, cable);
-    if (vp == 0.0 || gSigCands[ipl][ipad].empty()) { ++nUndetermined; continue; }
+    if (r.vp == 0.0 || !gCandidatesByChannel.count(key)) continue;
     TH1F h("resid", "", 2000, -120, 80);
-    h.SetDirectory(nullptr);
-    for (auto &c : gSigCands[ipl][ipad]) h.Fill(vp * (c.halfDiff - cable) - c.pos);
-    gSigma[ipl][ipad] = h.GetStdDev() / (2.0 * vp);
-    ++nComputed;
+    for (auto &c : gCandidatesByChannel[key])
+      h.Fill(r.vp * 0.5 * (c.twNeg - 2.0 * r.cable - c.twPos) - c.trackPos);
+    if (h.GetEntries() > 0) { gSigma[ch.plane][ch.paddle - 1] = h.GetStdDev() / (2.0 * r.vp); ++nComputed; }
   }
   gSigmaComputed = (nComputed > 0 || nCopiedFromRef > 0);
-  printf("Sigma: computed for %d paddle(s) from this run's own data, copied from the reference for %d paddle(s) (v_p/cable identical to it), %d paddle(s) left undetermined (0.0), out of %d total.\n",
-         nComputed, nCopiedFromRef, nUndetermined, (int)gChannels.size());
+  printf("Computed sigma for %d paddle(s) from this run's own data, copied reference sigma for %d paddle(s), out of %d total.\n",
+         nComputed, nCopiedFromRef, (int)gChannels.size());
 }
 
 void WriteLegacyParam(const TString &tag) {
@@ -685,18 +631,25 @@ void WriteLegacyParam(const TString &tag) {
       }
       out << std::endl;
     };
-    // PosSigma and NegSigma are the same array written twice.
-    writeSigmaBlock("hhodo_PosSigma");
+    writeSigmaBlock("hhodo_PosSigma"); // Pos and Neg are the same array, as in the original
     writeSigmaBlock("hhodo_NegSigma");
-  } else if (gHaveCarriedSigma) {
-    out << ";PMTs Time Diff. Sigma Parameters (carried over, not recomputed this session)" << std::endl;
-    out << gSigmaPosBlockRaw.Data() << std::endl << gSigmaNegBlockRaw.Data() << std::endl;
   } else {
-    out << ";PMTs Time Diff. Sigma Parameters (placeholder)" << std::endl;
-    out << "hhodo_PosSigma = ";
-    for (Int_t i = 0; i < nBarsMax; i++) out << "1.000000, 1.000000, 1.000000, 1.000000," << std::endl;
-    out << std::endl << "hhodo_NegSigma = ";
-    for (Int_t i = 0; i < nBarsMax; i++) out << "1.000000, 1.000000, 1.000000, 1.000000," << std::endl;
+    TString ownPath = LegacyParamPath(tag, kTRUE);
+    std::ifstream ownTest(ownPath.Data());
+    TString sourcePath = ownTest.is_open() ? ownPath : LegacyParamPath("", kFALSE);
+    ownTest.close();
+    TString sigPos = ExtractRawBlock(sourcePath, "hhodo_PosSigma");
+    TString sigNeg = ExtractRawBlock(sourcePath, "hhodo_NegSigma");
+    if (sigPos.Length() && sigNeg.Length()) {
+      out << ";PMTs Time Diff. Sigma Parameters (carried over, not recomputed this session)" << std::endl;
+      out << sigPos.Data() << std::endl << sigNeg.Data() << std::endl;
+    } else {
+      out << ";PMTs Time Diff. Sigma Parameters (placeholder)" << std::endl;
+      out << "hhodo_PosSigma = ";
+      for (Int_t i = 0; i < nBarsMax; i++) out << "1.000000, 1.000000, 1.000000, 1.000000," << std::endl;
+      out << std::endl << "hhodo_NegSigma = ";
+      for (Int_t i = 0; i < nBarsMax; i++) out << "1.000000, 1.000000, 1.000000, 1.000000," << std::endl;
+    }
   }
   out.close();
   printf("Wrote %s\n", outPath.Data());
@@ -966,9 +919,9 @@ void RunNonInteractive() {
       }
     }
   }
-  // else: gCompareOnly or gSigmaOnly -- gResults was already fully
-  // populated by LoadOwnSavedResults() before this function was ever
-  // called; no fitting happens here at all.
+  // else: gCompareOnly or gSigmaOnly -- gResults was already fully populated
+  // by LoadOwnSavedResults() before this function was ever called; no
+  // fitting happens here at all in either mode.
   gSystem->mkdir(gOutDir, kTRUE);
   TString pdfPath = Form("%s/vpcalib_hms_%s_summary.pdf", gOutDir.Data(), EffectiveTag().Data());
   TCanvas c("c", "c", 900, 700);
@@ -1023,8 +976,6 @@ void vpcalib_app(Int_t run = 0, Int_t referenceRun = 0, TString referenceTag = "
   gSigmaOnly = sigmaOnly;
   if (compareOnly && sigmaOnly)
     printf("WARNING: both compareOnly and sigmaOnly are set -- compareOnly wins, nothing will be saved.\n");
-  if (sigmaOnly && !compareOnly && referenceTag.Length() == 0 && referenceRun == 0)
-    printf("WARNING: sigmaOnly without a reference (e.g. referenceTag=\"vanilla\") -- no sigma can be copied, every paddle will be recomputed.\n");
   if (compareOnly && referenceTag.Length() == 0 && referenceRun == 0) {
     gReferenceTag = "vanilla";
     printf("compareOnly=true with no referenceRun/referenceTag given -- defaulting to referenceTag=\"vanilla\" "
@@ -1052,15 +1003,13 @@ void vpcalib_app(Int_t run = 0, Int_t referenceRun = 0, TString referenceTag = "
   }
 
   if (compareOnly || sigmaOnly) {
-    // Assert the calibration was already committed -- compareOnly and
-    // sigmaOnly never fit from scratch; both load this tag's existing
-    // velFit/cableFit. compareOnly never saves; sigmaOnly saves the
-    // recomputed sigma with velFit/cableFit unchanged.
+    // Assert the calibration was already committed -- compareOnly is a
+    // review mode, not a fitting mode, and never fits from scratch.
     TString ownPath = LegacyParamPath(EffectiveTag(), kTRUE);
     std::ifstream ownTest(ownPath.Data());
     if (!ownTest.is_open()) {
       printf("ERROR: compareOnly/sigmaOnly requires an existing staged calibration for tag \"%s\", but none found at %s.\n"
-             "Run vpcalib_app interactively, or in batch mode with compareOnly=false, to produce it first.\n",
+             "Run vpcalib_app in a normal (fitting) session first to produce it.\n",
              EffectiveTag().Data(), ownPath.Data());
       return;
     }
@@ -1076,7 +1025,6 @@ void vpcalib_app(Int_t run = 0, Int_t referenceRun = 0, TString referenceTag = "
   LoadReference();
   if (compareOnly || sigmaOnly) LoadOwnSavedResults(); // already confirmed to exist above; no fitting, ever
   else SeedFromOwnPriorSave();
-  LoadCarriedSigma();
 
   if (nonInteractive) { RunNonInteractive(); return; }
 
