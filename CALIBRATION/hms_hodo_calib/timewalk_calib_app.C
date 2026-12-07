@@ -833,7 +833,7 @@ void timewalk_calib_app(Int_t run = 0, Int_t referenceRun = 0, TString reference
                               Double_t fitRangeLow = 50.0, Double_t fitRangeHigh = 300.0,
                               Bool_t applyPidRefCuts = kFALSE,
                               Double_t fitYLow = 10.0, Double_t fitYHigh = 30.0,
-                              Bool_t compareOnly = kTRUE) {//change it to kFalse to do the new calibration
+                              Bool_t compareOnly = kFALSE) {//change it to kFALSE to do the new calibration
   if (run == 0 && runs.Length() == 0) {
     printf("ERROR: must supply a run number, e.g. timewalk_calib_app(26138)\n"); return;
   }
